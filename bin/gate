@@ -277,11 +277,21 @@ watch_run() {
 
 # ---------------------------------------------------------------- gate push
 watch_push() {
-  local sha="$1" start appeared=0; start=$(date +%s)
+  local sha="$1" start; start=$(date +%s)
   KIND="push"; SUBJECT="push ${sha:0:12}"
   [ -n "$REPO" ] || REPO=$(repo_from_git)
   [ -n "$REPO" ] || die "push needs --repo owner/name"
   SHA="$sha"
+
+  # A repo with no workflows at all will never produce runs: say so instead of
+  # burning the whole timeout waiting for something that cannot happen.
+  local wfcount
+  wfcount=$(gh api "repos/$REPO/actions/workflows" -q '.total_count // 0' 2>/dev/null || echo "")
+  if [ "$wfcount" = "0" ]; then
+    VERDICT="NOTFOUND"; DETAIL="no workflows configured in $REPO, so a push triggers nothing"
+    NEXT="nothing to wait on; if a run is expected, pass --workflow NAME"
+    emit 30
+  fi
 
   while :; do
     local j
@@ -290,11 +300,14 @@ watch_push() {
     [ -n "${j:-}" ] || n=0
 
     if [ "$n" = "0" ] || [ "$n" = "" ]; then
-      if [ "$appeared" = 0 ] && [ "$(elapsed_left "$start")" -gt $(( TIMEOUT - APPEAR )) ]; then
-        DETAIL="no workflow run has registered for $sha yet"
-        sleep_step "$start" || { VERDICT="NOTFOUND"; DETAIL="no workflow runs for sha $sha in $REPO (nothing to wait on)"; NEXT="check that a workflow triggers on this push"; emit 30; }
+      # give workflows APPEAR seconds to register, then stop asserting there is
+      # anything to wait for
+      if [ "$(elapsed_left "$start")" -le "$APPEAR" ]; then
+        DETAIL="waiting for runs triggered by $sha"; sleep_step "$start" || timeout_emit "$DETAIL"
       else
-        appeared=1; DETAIL="waiting for runs triggered by $sha"; sleep_step "$start" || timeout_emit "$DETAIL"
+        VERDICT="NOTFOUND"; DETAIL="no workflow run registered for $sha in $REPO within ${APPEAR}s (nothing to wait on)"
+        NEXT="check that a workflow triggers on this push, or pass --workflow NAME"
+        emit 30
       fi
       continue
     fi
