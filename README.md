@@ -125,6 +125,13 @@ keeps working on its own.
   a PR that leaves the queue without merging.
 - **Merge commit, not head.** After a squash merge, `gate` reports and hands over
   `mergeCommit.oid`, because the head SHA has no post-merge runs.
+- **Retirement is monotone.** Resolving a gate writes a tombstone and filters it out on
+  read, and writes to the pending list merge by id instead of replacing it. OpenCode can
+  hold more than one live plugin instance after a config or hot reload; with plain
+  read-modify-write, a stale instance silently undid retirements and reminders nagged
+  for hours. A tombstone cannot be un-written by an older writer.
+- **Show the obligation before touching storage.** The follow-up command is appended to
+  the tool result first; a storage failure can cost the reminder, never the annotation.
 
 ## Limitations
 
