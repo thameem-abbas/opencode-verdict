@@ -1,0 +1,465 @@
+#!/usr/bin/env bash
+# gate — bounded, exit-code-driven waits for asynchronous GitHub outcomes.
+#
+# Every subcommand answers one question: "is this async thing finished, and
+# did it win?" It ALWAYS returns a verdict before the shell timeout, so a
+# model can never end a turn with "the PR is up" and no result.
+#
+#   gate pr      <pr>            CI + review + mergeability
+#   gate queue   <pr>            merge-queue position, then merged
+#   gate run     <run-id|url>    one workflow run
+#   gate push    <sha>           all runs triggered by a push to that sha
+#   gate deploy  <sha>           deployment / Pages state for that sha
+#   gate url     <github-url>    auto-detect the right watcher
+#   gate pending                 in-flight gates recorded by this host
+#
+# Exit codes (stable across subcommands):
+#   0  GREEN | MERGED | CLOSED        success, terminal
+#  10  FAILED                          a check/run/deployment failed
+#  11  BLOCKED | QUEUE_DROPPED         needs a human or a fix, will not resolve alone
+#  12  CONFLICT                        merge conflict / branch behind
+#  20  TIMEOUT                         still in flight when the deadline hit
+#  30  NOTFOUND                        nothing to watch (wrong sha/repo/mode)
+#  40  ERROR                           auth, usage, or API failure
+#
+# This command is read-only against GitHub: it never merges, pushes, or edits.
+set -uo pipefail
+
+VERSION="1.0.0"
+DEFAULT_TIMEOUT="${GATE_TIMEOUT:-480}"
+DEFAULT_INTERVAL="${GATE_INTERVAL:-10}"
+STATE_DIR="${GATE_STATE_DIR:-$HOME/.local/state/gate/pending}"
+
+REPO=""; TIMEOUT="$DEFAULT_TIMEOUT"; INTERVAL="$DEFAULT_INTERVAL"
+JSON=0; REQUIRE="green"; APPEAR=120; WORKFLOW=""; ENVIRONMENT=""
+
+usage() { awk 'NR>2 && /^set -/ {exit} NR>2 {sub(/^# ?/,""); print}' "$0"; }
+
+die() { VERDICT="ERROR"; DETAIL="$1"; emit 40; }
+
+# ---------------------------------------------------------------- verdict I/O
+emit() { # emit <exit-code>  (VERDICT/DETAIL/SUBJECT/SHA/URL/NEXT already set)
+  local code="$1"
+  # Terminal verdicts retire the gate. TIMEOUT/ERROR keep it, because the
+  # work is still in flight and a later turn must be able to resume watching.
+  case "$code" in 0|10|11|12|30) clear_pending 2>/dev/null || true ;; esac
+  if [ "$JSON" = 1 ]; then
+    jq -nc \
+      --arg verdict "$VERDICT" --arg detail "${DETAIL:-}" \
+      --arg subject "${SUBJECT:-}" --arg sha "${SHA:-}" \
+      --arg url "${URL:-}" --arg next "${NEXT:-}" --argjson code "$code" \
+      '{verdict:$verdict,code:$code,subject:$subject,sha:$sha,url:$url,detail:$detail,next:$next}'
+  else
+    printf 'VERDICT=%s\n' "$VERDICT"
+    [ -n "${SUBJECT:-}" ] && printf 'SUBJECT=%s\n' "$SUBJECT"
+    [ -n "${SHA:-}" ]     && printf 'SHA=%s\n' "$SHA"
+    [ -n "${URL:-}" ]     && printf 'URL=%s\n' "$URL"
+    [ -n "${DETAIL:-}" ]  && printf 'DETAIL=%s\n' "$DETAIL"
+    [ -n "${NEXT:-}" ]    && printf 'NEXT=%s\n' "$NEXT"
+  fi
+  exit "$code"
+}
+
+# ------------------------------------------------------------- pending state
+state_key() { printf '%s' "${REPO}|${KIND}|${SUBJECT}" | tr '/ :#' '____' | tr -cd 'A-Za-z0-9._-'; }
+mark_pending() {
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  jq -nc --arg kind "$KIND" --arg repo "$REPO" --arg subject "$SUBJECT" \
+         --arg url "${URL:-}" --arg sha "${SHA:-}" --arg session "${OPENCODE_SESSION_ID:-}" \
+         --arg cwd "$PWD" --argjson started "$(date +%s)" \
+         '{kind:$kind,repo:$repo,subject:$subject,url:$url,sha:$sha,session:$session,cwd:$cwd,started:$started}' \
+    > "$STATE_DIR/$(state_key).json" 2>/dev/null || true
+}
+clear_pending() { rm -f "$STATE_DIR/$(state_key).json" 2>/dev/null; }
+
+# -------------------------------------------------------------------- helpers
+repo_from_git() {
+  git remote get-url origin 2>/dev/null \
+    | sed -E 's#^(https?://[^/]+/|git@[^:]+:)##; s#\.git$##'
+}
+
+online() {
+  gh api rate_limit >/dev/null 2>&1 || {
+    VERDICT="ERROR"
+    DETAIL="gh cannot reach github.com (auth or network). Check: gh auth status"
+    emit 40
+  }
+}
+
+elapsed_left() { # elapsed_left <start> -> remaining seconds
+  echo $(( TIMEOUT - ($(date +%s) - $1) ))
+}
+
+sleep_step() {
+  local left; left=$(elapsed_left "$1")
+  [ "$left" -le 0 ] && return 1
+  local s="$INTERVAL"; [ "$s" -gt "$left" ] && s="$left"
+  sleep "$s"
+  return 0
+}
+
+timeout_emit() {
+  VERDICT="TIMEOUT"
+  DETAIL="${1:-still in flight} (no verdict after ${TIMEOUT}s)"
+  NEXT="${NEXT:-re-run the same gate command to keep waiting}"
+  emit 20
+}
+
+# Shared jq: normalises check runs (conclusion) and status contexts (state).
+JQ_CHECKS='
+  def concl: (.conclusion // .state // "");
+  def isfail: concl | IN("FAILURE","CANCELLED","TIMED_OUT","ACTION_REQUIRED","STARTUP_FAILURE","STALE","ERROR");
+  def ispending: ((concl | IN("QUEUED","IN_PROGRESS","PENDING","WAITING","REQUESTED","EXPECTED")) or (concl == ""));
+  def name: (.name // .context // "check");
+'
+
+# ------------------------------------------------------------------ gate pr
+# Uses `gh pr checks` buckets, which already collapse superseded runs to the
+# latest attempt per check name (raw statusCheckRollup does not, and would
+# report stale CANCELLED runs as failures).
+watch_pr() {
+  local pr="$1" start; start=$(date +%s)
+  KIND="pr"; SUBJECT="pr#$pr"
+  REPO=${REPO:-$(repo_from_git)}
+  while :; do
+    local j c
+    j=$(gh pr view "$pr" ${REPO:+--repo "$REPO"} \
+        --json state,isDraft,mergeable,mergeStateStatus,reviewDecision,mergedAt,url,number,headRefOid,mergeCommit,autoMergeRequest 2>/dev/null)
+    c=$(gh pr checks "$pr" ${REPO:+--repo "$REPO"} --json name,bucket,state 2>/dev/null)
+    [ -n "$c" ] || c='[]'
+    jq -e . >/dev/null 2>&1 <<<"$c" || c='[]'
+
+    if [ -n "$j" ]; then
+      URL=$(jq -r '.url // ""' <<<"$j")
+      SUBJECT="pr#$(jq -r .number <<<"$j")"
+      [ -n "$URL" ] && REPO=${REPO:-$(sed -E 's#https?://[^/]+/##; s#/pull/.*##' <<<"$URL")}
+      # after a merge the commit that matters is the merge commit, not the head
+      SHA=$(jq -r '(.mergeCommit.oid // .headRefOid) // ""' <<<"$j")
+      mark_pending
+
+      local state draft mergeable mss review merged auto fails pending cancelled
+      state=$(jq -r '.state' <<<"$j")
+      draft=$(jq -r '.isDraft|tostring' <<<"$j")
+      mergeable=$(jq -r '.mergeable // "UNKNOWN"' <<<"$j")
+      mss=$(jq -r '.mergeStateStatus // "UNKNOWN"' <<<"$j")
+      review=$(jq -r '.reviewDecision // "-"' <<<"$j")
+      merged=$(jq -r '(.mergedAt != null)|tostring' <<<"$j")
+      auto=$(jq -r '(.autoMergeRequest != null)|tostring' <<<"$j")
+      fails=$(jq -r '[.[]|select(.bucket=="fail")|.name]|join(", ")' <<<"$c")
+      pending=$(jq -r '[.[]|select(.bucket=="pending")|.name]|join(", ")' <<<"$c")
+      cancelled=$(jq -r '[.[]|select(.bucket=="cancel")|.name]|join(", ")' <<<"$c")
+
+      case "$state" in
+        MERGED) VERDICT="MERGED"; DETAIL="merged"; NEXT="verify main: gate push ${SHA:0:12}"; emit 0 ;;
+        CLOSED) VERDICT="CLOSED"; DETAIL="closed without merging"; emit 0 ;;
+      esac
+      if [ -n "$fails" ]; then
+        VERDICT="FAILED"; DETAIL="failing checks: $fails"
+        NEXT="gh pr checks $pr --json name,link  (fix, push, re-run this gate)"
+        emit 10
+      fi
+      if [ "$review" = "CHANGES_REQUESTED" ]; then
+        VERDICT="BLOCKED"; DETAIL="review requested changes"; NEXT="address the review threads"; emit 11
+      fi
+      if [ "$mss" = "DIRTY" ]; then
+        VERDICT="CONFLICT"; DETAIL="merge conflict with base branch"; NEXT="rebase or merge base, push"; emit 12
+      fi
+      if [ "$REQUIRE" = "green" ] && [ -z "$pending" ] && [ "$mergeable" = "MERGEABLE" ]; then
+        local suffix=""
+        [ "$draft" = "true" ] && suffix=", DRAFT"
+        if [ "$auto" = "true" ]; then
+          VERDICT="QUEUED"
+          DETAIL="checks green, auto-merge armed${suffix}"
+          NEXT="gate queue $pr  to follow it to MERGED"
+        else
+          VERDICT="GREEN"
+          DETAIL="checks green${cancelled:+ (superseded: $cancelled)}${suffix}"
+          NEXT="merge it: gate queue $pr  (or gate push after merge)"
+        fi
+        emit 0
+      fi
+      if [ "$REQUIRE" = "merged" ]; then
+        DETAIL="not merged yet; pending: ${pending:-none}"
+      else
+        DETAIL="waiting on: ${pending:-mergeability($mergeable/$mss)}"
+      fi
+    else
+      DETAIL="waiting for PR to become readable"
+    fi
+    # Generic hint: a pending check that never turns green may be a merge
+    # controller (queue or merge bot). That belongs to `gate queue`.
+    [ -n "${pending:-}" ] && NEXT="if $pending is a merge controller, run: gate queue $pr"
+    sleep_step "$start" || timeout_emit "$DETAIL"
+  done
+}
+
+# --------------------------------------------------------------- gate queue
+# Follows the GitHub merge queue and waits for MERGED:
+#   mergeQueueEntry { state, position, estimatedTimeToMerge }
+watch_queue() {
+  local pr="$1" start seen=0; start=$(date +%s)
+  KIND="queue"; SUBJECT="pr#$pr"
+  REPO=${REPO:-$(repo_from_git)}
+  [ -n "$REPO" ] || die "queue needs --repo owner/name"
+  local owner="${REPO%%/*}" name="${REPO##*/}"
+
+  while :; do
+    local j q
+    j=$(gh api graphql -f query="query{repository(owner:\"$owner\",name:\"$name\"){pullRequest(number:$pr){
+          number state url mergedAt isDraft reviewDecision mergeable
+          mergeQueueEntry{state position estimatedTimeToMerge}
+          mergeCommit{oid}
+          commits(last:1){nodes{commit{oid}}}}}}" 2>/dev/null)
+    q=$(jq -c '.data.repository.pullRequest // empty' <<<"${j:-{\}}" 2>/dev/null)
+
+    if [ -z "$q" ] || [ "$q" = "null" ]; then
+      DETAIL="PR not readable yet"
+      sleep_step "$start" || timeout_emit "$DETAIL"; continue
+    fi
+    URL=$(jq -r '.url // ""' <<<"$q"); SUBJECT="pr#$(jq -r .number <<<"$q")"
+    SHA=$(jq -r '(.mergeCommit.oid // .commits.nodes[0].commit.oid) // ""' <<<"$q")
+    mark_pending
+    local state entry est pos review mergeable
+    state=$(jq -r .state <<<"$q"); review=$(jq -r '.reviewDecision//"-"' <<<"$q")
+    mergeable=$(jq -r '.mergeable//"UNKNOWN"' <<<"$q")
+    entry=$(jq -r '.mergeQueueEntry.state // ""' <<<"$q")
+    pos=$(jq -r '.mergeQueueEntry.position // ""' <<<"$q")
+    est=$(jq -r '.mergeQueueEntry.estimatedTimeToMerge // ""' <<<"$q")
+
+    case "$state" in
+      MERGED) VERDICT="MERGED"; DETAIL="merged"; NEXT="verify main: gate push ${SHA:0:12}"; emit 0 ;;
+      CLOSED) VERDICT="CLOSED"; DETAIL="closed without merging"; emit 0 ;;
+    esac
+    [ "$review" = "CHANGES_REQUESTED" ] && { VERDICT="BLOCKED"; DETAIL="review requested changes"; emit 11; }
+    [ "$mergeable" = "CONFLICTING" ] && { VERDICT="CONFLICT"; DETAIL="conflicts with base"; emit 12; }
+
+    if [ -n "$entry" ]; then
+      seen=1
+      DETAIL="github merge queue: $entry${pos:+ position=$pos}${est:+ eta=${est}s}"
+    elif [ "$seen" = 1 ]; then
+      VERDICT="QUEUE_DROPPED"; DETAIL="left the merge queue without merging"
+      NEXT="re-enqueue, or merge manually once checks pass"; emit 11
+    else
+      DETAIL="not in the merge queue yet${mergeable:+, mergeable=$mergeable}"
+      NEXT="enqueue it (gh pr merge $pr --auto) and re-run this gate"
+    fi
+    sleep_step "$start" || timeout_emit "$DETAIL"
+  done
+}
+
+# ----------------------------------------------------------------- gate run
+watch_run() {
+  local id="$1" start; start=$(date +%s)
+  KIND="run"; SUBJECT="run#$id"
+  while :; do
+    local j
+    j=$(gh run view "$id" ${REPO:+--repo "$REPO"} --json status,conclusion,url,workflowName,headSha,event 2>/dev/null)
+    if [ -n "$j" ]; then
+      URL=$(jq -r '.url // ""' <<<"$j"); SHA=$(jq -r '.headSha // ""' <<<"$j")
+      local wf status concl
+      wf=$(jq -r '.workflowName // "workflow"' <<<"$j"); SUBJECT="run#$id ($wf)"
+      mark_pending
+      status=$(jq -r .status <<<"$j"); concl=$(jq -r '.conclusion // ""' <<<"$j")
+      if [ "$status" = "completed" ]; then
+        case "$concl" in
+          success) VERDICT="GREEN"; DETAIL="$wf succeeded"; emit 0 ;;
+          skipped|neutral) VERDICT="GREEN"; DETAIL="$wf ended $concl"; emit 0 ;;
+          *) VERDICT="FAILED"; DETAIL="$wf ended $concl"; NEXT="gh run view $id --log-failed"; emit 10 ;;
+        esac
+      fi
+      DETAIL="$wf is $status"
+    else
+      DETAIL="waiting for run to appear"
+    fi
+    sleep_step "$start" || timeout_emit "$DETAIL"
+  done
+}
+
+# ---------------------------------------------------------------- gate push
+watch_push() {
+  local sha="$1" start appeared=0; start=$(date +%s)
+  KIND="push"; SUBJECT="push ${sha:0:12}"
+  [ -n "$REPO" ] || REPO=$(repo_from_git)
+  [ -n "$REPO" ] || die "push needs --repo owner/name"
+  SHA="$sha"
+
+  while :; do
+    local j
+    j=$(gh api "repos/$REPO/actions/runs?head_sha=$sha&per_page=50" 2>/dev/null)
+    local n; n=$(jq -r '.total_count // 0' <<<"${j:-{\}}")
+    [ -n "${j:-}" ] || n=0
+
+    if [ "$n" = "0" ] || [ "$n" = "" ]; then
+      if [ "$appeared" = 0 ] && [ "$(elapsed_left "$start")" -gt $(( TIMEOUT - APPEAR )) ]; then
+        DETAIL="no workflow run has registered for $sha yet"
+        sleep_step "$start" || { VERDICT="NOTFOUND"; DETAIL="no workflow runs for sha $sha in $REPO (nothing to wait on)"; NEXT="check that a workflow triggers on this push"; emit 30; }
+      else
+        appeared=1; DETAIL="waiting for runs triggered by $sha"; sleep_step "$start" || timeout_emit "$DETAIL"
+      fi
+      continue
+    fi
+    appeared=1
+    mark_pending
+
+    local summary running failed ok
+    summary=$(jq -r --arg wf "$WORKFLOW" "$JQ_CHECKS"'
+      [ .workflow_runs[]
+        | select($wf == "" or (.workflowName // .name // "") == $wf)
+        | select(.event != "pull_request")
+        | {name:(.workflowName // .name // "workflow"),
+           done:(.status == "completed"),
+           bad:((.conclusion // "") | IN("failure","cancelled","timed_out","action_required","startup_failure","stale")),
+           con:(.conclusion // .status // "queued"),
+           url:.html_url} ] as $r
+      | { total:($r|length),
+          done:([$r[]|select(.done)]|length),
+          failed:([$r[]|select(.done and .bad)|.name]|join(",")),
+          running:([$r[]|select(.done|not)|.name]|join(",")),
+          example:([$r[]|select(.url)|.url][0] // "") }' <<<"$j")
+
+    local total done failed running example
+    total=$(jq -r .total <<<"$summary"); done=$(jq -r .done <<<"$summary")
+    failed=$(jq -r .failed <<<"$summary"); running=$(jq -r .running <<<"$summary")
+    example=$(jq -r .example <<<"$summary"); [ -n "$example" ] && URL="$example"
+
+    if [ "$total" -gt 0 ] && [ "$done" = "$total" ]; then
+      if [ -n "$failed" ]; then
+        VERDICT="FAILED"; DETAIL="failed workflows: $failed"
+        NEXT="gh run list --commit $sha --json name,conclusion,url"
+        emit 10
+      fi
+      VERDICT="GREEN"; DETAIL="all $total runs succeeded for ${sha:0:12}"; emit 0
+    fi
+    DETAIL="runs: $done/$total done${running:+, in flight: $running}"
+    sleep_step "$start" || timeout_emit "$DETAIL"
+  done
+}
+
+# -------------------------------------------------------------- gate deploy
+watch_deploy() {
+  local sha="$1" start; start=$(date +%s)
+  KIND="deploy"; SUBJECT="deploy ${sha:0:12}"
+  [ -n "$REPO" ] || REPO=$(repo_from_git)
+  [ -n "$REPO" ] || die "deploy needs --repo owner/name"
+  SHA="$sha"
+
+  while :; do
+    local deps
+    deps=$(gh api "repos/$REPO/deployments?sha=$sha&per_page=30" 2>/dev/null)
+    if [ -z "$deps" ] || [ "$(jq -r 'length' <<<"${deps:-[]}")" = "0" ]; then
+      DETAIL="no deployment object for ${sha:0:12} yet"
+      sleep_step "$start" || {
+        VERDICT="NOTFOUND"
+        DETAIL="repo $REPO publishes no deployments for this sha"
+        NEXT="use: gate push ${sha:0:12}  (Actions-based deploys, e.g. Pages workflows)"
+        emit 30
+      }
+      continue
+    fi
+    mark_pending
+
+    local states="" worst="" anyopen=0 n
+    n=$(jq -r 'length' <<<"$deps")
+    local i=0
+    while [ "$i" -lt "$n" ]; do
+      local did env url st
+      did=$(jq -r ".[$i].id" <<<"$deps")
+      env=$(jq -r ".[$i].environment // \"-\"" <<<"$deps")
+      url=$(jq -r ".[$i].url // \"\"" <<<"$deps")
+      [ -z "$ENVIRONMENT" ] || [ "$env" = "$ENVIRONMENT" ] || { i=$((i+1)); continue; }
+      [ -n "$url" ] && URL=$(gh api "$url/statuses?per_page=1" -q '.[0].target_url // empty' 2>/dev/null)
+      st=$(gh api "$url/statuses?per_page=1" -q '.[0].state // "pending"' 2>/dev/null)
+      st=${st:-pending}
+      states="$states $env=$st"
+      case "$st" in
+        success) : ;;
+        failure|error) worst="$env:$st" ;;
+        *) anyopen=1 ;;
+      esac
+      i=$((i+1))
+    done
+
+    if [ -n "$worst" ]; then
+      VERDICT="FAILED"; DETAIL="deployment failed:$states"; NEXT="read the deploy logs, fix, push"; emit 10
+    elif [ "$anyopen" = 0 ] && [ -n "$states" ]; then
+      VERDICT="GREEN"; DETAIL="deployed:$states"; emit 0
+    fi
+    DETAIL="waiting:$states"
+    sleep_step "$start" || timeout_emit "$DETAIL"
+  done
+}
+
+# ------------------------------------------------------------ gate pending
+list_pending() {
+  local files=()
+  shopt -s nullglob
+  files=("$STATE_DIR"/*.json)
+  shopt -u nullglob
+  if [ "$JSON" = 1 ]; then
+    if [ ${#files[@]} -eq 0 ]; then echo '[]'; else jq -s '.' "${files[@]}"; fi
+  else
+    [ ${#files[@]} -eq 0 ] && { echo "no pending gates"; return 0; }
+    for f in "${files[@]}"; do jq -r --argjson now "$(date +%s)" '"\(((($now - .started)/60)|floor))m  \(.repo)  \(.kind) \(.subject)  \(.url // "")"' "$f"; done
+  fi
+}
+
+# -------------------------------------------------------------- arg parsing
+CMD="${1:-}"; shift 2>/dev/null || true
+TARGET=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -R|--repo) REPO="$2"; shift 2 ;;
+    --repo=*) REPO="${1#*=}"; shift ;;
+    --timeout) TIMEOUT="$2"; shift 2 ;;
+    --timeout=*) TIMEOUT="${1#*=}"; shift ;;
+    --interval) INTERVAL="$2"; shift 2 ;;
+    --require) REQUIRE="$2"; shift 2 ;;
+    --require=*) REQUIRE="${1#*=}"; shift ;;
+    --workflow) WORKFLOW="$2"; shift 2 ;;
+    --env) ENVIRONMENT="$2"; shift 2 ;;
+    --appear) APPEAR="$2"; shift 2 ;;
+    --json) JSON=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die "unknown flag: $1" ;;
+    *) TARGET="$1"; shift ;;
+  esac
+done
+
+mkdir -p "$STATE_DIR" 2>/dev/null || STATE_DIR="${TMPDIR:-/tmp}/gate-pending"
+
+case "$CMD" in
+  pr|queue|run|push|deploy) command -v gh >/dev/null || die "gh is not installed" ;;
+esac
+
+case "$CMD" in
+  pr)     [ -n "$TARGET" ] || die "usage: gate pr <number|url>"; TARGET="${TARGET##*/pull/}"; TARGET="${TARGET%%[/?#]*}"
+          online; watch_pr "$TARGET" ;;
+  queue)  [ -n "$TARGET" ] || die "usage: gate queue <number|url>"; TARGET="${TARGET##*/pull/}"; TARGET="${TARGET%%[/?#]*}"
+          online; watch_queue "$TARGET" ;;
+  run)    [ -n "$TARGET" ] || die "usage: gate run <run-id|url>"; TARGET="${TARGET##*/runs/}"; TARGET="${TARGET%%[/?#]*}"
+          online; watch_run "$TARGET" ;;
+  push)   [ -n "$TARGET" ] || die "usage: gate push <sha>"
+          online; watch_push "$TARGET" ;;
+  deploy) [ -n "$TARGET" ] || die "usage: gate deploy <sha> [--env name]"
+          online; watch_deploy "$TARGET" ;;
+  pending) list_pending ;;
+  prune)
+    find "$STATE_DIR" -name '*.json' -mmin +1440 -delete 2>/dev/null || true
+    echo "pruned gates older than 24h" ;;
+  version) echo "gate $VERSION" ;;
+  url)
+    [ -n "$TARGET" ] || die "usage: gate url <github-url>"
+    case "$TARGET" in
+      */pull/*)   REPO="${REPO:-$(sed -E 's#^https?://[^/]+/##; s#/pull/.*##' <<<"$TARGET")}"
+                  watch_pr "$(sed -E 's#.*/pull/([0-9]+).*#\1#' <<<"$TARGET")" ;;
+      */actions/runs/*|*/runs/*)
+                  REPO="${REPO:-$(sed -E 's#^https?://[^/]+/##; s#/(actions/)?runs/.*##' <<<"$TARGET")}"
+                  online; watch_run "$(sed -E 's#.*/runs/([0-9]+).*#\1#' <<<"$TARGET")" ;;
+      */commit/*) REPO="${REPO:-$(sed -E 's#^https?://[^/]+/##; s#/commit/.*##' <<<"$TARGET")}"
+                  online; watch_push "$(sed -E 's#.*/commit/([0-9a-f]{7,40}).*#\1#' <<<"$TARGET")" ;;
+      *github.com/*) die "unrecognised GitHub URL: $TARGET" ;;
+      *)          die "not a GitHub URL: $TARGET" ;;
+    esac ;;
+  ""|-h|--help|help) usage ;;
+  *) die "unknown subcommand: $CMD (try: gate --help)" ;;
+esac

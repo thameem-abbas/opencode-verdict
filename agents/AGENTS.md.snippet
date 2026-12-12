@@ -1,0 +1,5 @@
+## Asynchronous GitHub work
+
+- A turn that creates a PR, merges, pushes to a monitored branch, dispatches a workflow, or deploys must end with a `gate` verdict, not an assumption. Use the `gate` skill.
+- `gate pr|queue|run|push|deploy <target>` (or `gate url <github-url>`) blocks until the outcome is decided and prints `VERDICT=` plus an exit code. Add `--json` when parsing.
+- On `VERDICT=TIMEOUT`, report the URL and the pending items. Never describe the outcome as done on a timeout.
